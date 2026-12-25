@@ -1,0 +1,202 @@
+package tls
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// How one side of a connection behaves.
+@concurrent.Transferable()
+struct Config {
+    // Holds the name or the address that the certificate of the server must
+    // have. A server leaves it empty.
+    ServerName String
+    // Holds the protocols that may be spoken, the best one first, such as `h2`.
+    Protocols vec.Vec<String>
+    // Holds the certificates that are trusted, as PEM. When it is empty a
+    // client trusts those of the system, and a server asks for none.
+    Roots String
+    // Holds the own certificate and those between it and a root, as PEM.
+    Certificate String
+    // Holds the private key of the own certificate, as PEM.
+    Key String
+    // Whether a client takes any certificate. Then anybody in between can read
+    // and change everything, so this is only for tests.
+    IsUnchecked bool
+
+    // Returns the same settings once more.
+    fn Copy(self) Config {
+        var protocols = vec.New<String>()
+        self.Protocols.Each(fn(at usize, one String) void capture(&protocols) {
+            protocols.Push(text.Copy(one))
+        })
+        Config {
+            ServerName = text.Copy(self.ServerName)
+            Protocols = protocols
+            Roots = text.Copy(self.Roots)
+            Certificate = text.Copy(self.Certificate)
+            Key = text.Copy(self.Key)
+            IsUnchecked = self.IsUnchecked
+        }
+    }
+
+    // Writes the settings one after another, each with its size.
+    fn settings(self) octets.Octets {
+        var protocols = octets.New()
+        self.Protocols.Each(fn(at usize, one String) void capture(&protocols) {
+            const name = octets.FromText(one)
+            protocols.Push(u64.From(name.Len()) & 255)
+            protocols.Add(name)
+        })
+        var out = octets.New()
+        addPart(octets.FromText(self.ServerName), &out)
+        addPart(protocols, &out)
+        addPart(octets.FromText(self.Roots), &out)
+        addPart(octets.FromText(self.Certificate), &out)
+        addPart(octets.FromText(self.Key), &out)
+        out
+    }
+}
+
+fn addPart(part octets.Octets, &out octets.Octets) void {
+    out.PushLittle(u64.From(part.Len()), 4)
+    out.Add(part)
+}
+
+// Returns the usual settings of a client: the server must show a certificate
+// for its name that an authority known to the system has signed.
+fn To(serverName String) Config {
+    Config {
+        ServerName = text.Copy(serverName)
+        Protocols = vec.New<String>()
+        Roots = ""
+        Certificate = ""
+        Key = ""
+        IsUnchecked = false
+    }
+}
+
+// Returns the usual settings of a server.
+fn As(certificate String, key String) Config {
+    Config {
+        ServerName = ""
+        Protocols = vec.New<String>()
+        Roots = ""
+        Certificate = text.Copy(certificate)
+        Key = text.Copy(key)
+        IsUnchecked = false
+    }
+}
+
+// One side of a connection. It never touches the network: give `Receive` what
+// comes from there, and send what `Output` returns.
+@concurrent.Transferable()
+struct Session {
+    handle usize
+
+    fn drop(&self) void {
+        free(self.handle)
+        self.handle = 0
+    }
+}
+
+// Starts the side of a client. `Output` has the first message right away.
+fn NewClient(config Config) Result<own Session, String> {
+    if config.ServerName == "" && !config.IsUnchecked {
+        return .Err("the name of the server is missing")
+    }
+    start(false, config)
+}
+
+// Starts the side of a server, which needs a certificate and its key.
+fn NewServer(config Config) Result<own Session, String> {
+    if config.Certificate == "" || config.Key == "" {
+        return .Err("a server needs a certificate and its key")
+    }
+    start(true, config)
+}
+
+fn start(isServer bool, config Config) Result<own Session, String> {
+    const handle = open(isServer, config.IsUnchecked, config.settings())
+    if handle == 0 return .Err("there is no memory")
+    const out = own Session { handle = handle }
+    const wrong = out.fault()
+    if wrong != "" return .Err(wrong)
+    .Ok(out)
+}
+
+methods Session {
+    // Takes bytes from the network. Afterwards there may be something in
+    // `Output` and in `Input`. An error ends the session: send what `Output`
+    // still has, which tells the other side, and close the connection.
+    fn Receive(&self, data octets.Octets) Result<void, String> {
+        if run(self.handle, 1, data) return .Ok
+        .Err(self.fault())
+    }
+
+    // Encrypts data into `Output`. The session must be ready.
+    fn Send(&self, data octets.Octets) Result<void, String> {
+        if !self.IsReady() return .Err("the handshake is not done yet")
+        if run(self.handle, 2, data) return .Ok
+        .Err(self.fault())
+    }
+
+    // Tells the other side that nothing more comes. Send what `Output` has.
+    fn Close(&self) void {
+        discard run(self.handle, 3, octets.New())
+    }
+
+    // Returns the bytes that must go to the network, and forgets them.
+    fn Output(&self) octets.Octets {
+        fetch(self.handle, 1)
+    }
+
+    // Returns what the other side has said since the last time.
+    fn Input(&self) octets.Octets {
+        fetch(self.handle, 2)
+    }
+
+    // Tells whether the handshake is done, and the other side is who it should
+    // be.
+    fn IsReady(self) bool {
+        (stateOf(self.handle) & 1) != 0
+    }
+
+    // Tells whether the other side said that nothing more comes. A connection
+    // that ends without this may have been cut by somebody in between.
+    fn IsClosed(self) bool {
+        (stateOf(self.handle) & 2) != 0
+    }
+
+    // Returns the protocol that both sides chose, or nothing.
+    fn Protocol(self) String {
+        textOf(fetch(self.handle, 4))
+    }
+
+    // Returns the version, such as `TLSv1.3`.
+    fn Version(self) String {
+        textOf(fetch(self.handle, 5))
+    }
+
+    // Returns the name of the cipher.
+    fn Cipher(self) String {
+        textOf(fetch(self.handle, 7))
+    }
+
+    // Returns the certificate of the other side in DER, or nothing.
+    fn PeerCertificate(self) octets.Octets {
+        fetch(self.handle, 6)
+    }
+
+    // Returns why the session failed, or nothing.
+    fn fault(self) String {
+        textOf(fetch(self.handle, 3))
+    }
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return ""
+    }
+    out
+}

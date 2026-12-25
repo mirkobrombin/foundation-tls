@@ -1,0 +1,109 @@
+package tls
+
+import octets
+import std.bytes
+
+extern c fn bufferNative(size u64) *u8 as tls_buffer
+extern c fn releaseNative(buffer *u8, size u64) void as tls_release
+extern c fn openNative(
+    server u32,
+    unchecked u32,
+    settings *const u8,
+    size u64
+) usize as tls_open
+extern c fn freeNative(handle usize) void as tls_free
+extern c fn stateNative(handle usize) u32 as tls_state
+extern c fn runNative(
+    handle usize,
+    operation u32,
+    data *const u8,
+    size u64
+) i32 as tls_run
+extern c fn fetchNative(
+    handle usize,
+    what u32,
+    out *u8,
+    room u64
+) i64 as tls_fetch
+
+fn open(isServer bool, isUnchecked bool, settings octets.Octets) usize {
+    const yes u32 = 1
+    const no u32 = 0
+    const size = u64.From(settings.Len())
+    const input = settings.Bytes()
+    var out usize = 0
+    // SAFETY: the buffer holds the size given until it is released.
+    unsafe {
+        const source = bufferNative(size)
+        match input.CopyToRaw(source, size) {
+            Ok: {
+                out = openNative(
+                    yes if isServer else no,
+                    yes if isUnchecked else no,
+                    source,
+                    size
+                )
+            }
+            Err(error): {}
+        }
+        releaseNative(source, size)
+    }
+    out
+}
+
+fn run(handle usize, operation u32, data octets.Octets) bool {
+    const size = u64.From(data.Len())
+    const input = data.Bytes()
+    var isDone = false
+    // SAFETY: the session is alive as long as its owner calls this, and the
+    // buffer holds the size given until it is released.
+    unsafe {
+        const source = bufferNative(size)
+        match input.CopyToRaw(source, size) {
+            Ok: {
+                isDone = runNative(handle, operation, source, size) == 0
+            }
+            Err(error): {}
+        }
+        releaseNative(source, size)
+    }
+    isDone
+}
+
+fn fetch(handle usize, what u32) octets.Octets {
+    var out = octets.New()
+    // SAFETY: the session is alive as long as its owner calls this. The first
+    // call only tells the size, and the buffer has as much room.
+    unsafe {
+        const none = bufferNative(0)
+        const size = fetchNative(handle, what, none, 0)
+        releaseNative(none, 0)
+        if size > 0 {
+            const room = octets.Unsigned(size)
+            const target = bufferNative(room)
+            discard fetchNative(handle, what, target, room)
+            match bytes.CopyFromRaw(target, room) {
+                Ok(copy): {
+                    out = octets.FromBytes(copy)
+                }
+                Err(error): {}
+            }
+            releaseNative(target, room)
+        }
+    }
+    out
+}
+
+fn stateOf(handle usize) u32 {
+    // SAFETY: the session is alive as long as its owner calls this.
+    unsafe {
+        return stateNative(handle)
+    }
+}
+
+fn free(handle usize) void {
+    // SAFETY: the owner gives the handle up, and calls this once.
+    unsafe {
+        freeNative(handle)
+    }
+}

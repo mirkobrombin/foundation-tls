@@ -1,0 +1,215 @@
+package tls
+
+import octets
+import std.fs
+import std.text
+import vec
+
+fn fileOf(name String) String {
+    const out = fs.ReadTextSync("testdata/" + name, 65536) else {
+        panic("cannot read a file")
+    }
+    out
+}
+
+fn server() Config {
+    As(fileOf("server.pem"), fileOf("server.key"))
+}
+
+fn client(name String) Config {
+    var out = To(name)
+    out.Roots = fileOf("root.pem")
+    out
+}
+
+fn list(first String, second String) vec.Vec<String> {
+    var out = vec.New<String>()
+    out.Push(text.Copy(first))
+    if second != "" {
+        out.Push(text.Copy(second))
+    }
+    out
+}
+
+struct both {
+    near own Session
+    far own Session
+    fault String
+}
+
+// Carries messages from one side to the other until there are none left.
+methods both {
+    fn settle(&self) void {
+        var rounds = 0
+        while rounds < 20 && self.fault == "" {
+            const there = self.near.Output()
+            const back = self.far.Output()
+            if there.Len() + back.Len() == 0 {
+                return
+            }
+            // Bytes may come in any parts.
+            const middle = there.Len() / 3
+            self.fault = failure(self.far.Receive(there.Part(0, middle)))
+            if self.fault == "" {
+                const rest = there.Part(middle, there.Len())
+                self.fault = failure(self.far.Receive(rest))
+            }
+            const other = failure(self.near.Receive(back))
+            if self.fault == "" {
+                self.fault = text.Copy(other)
+            }
+            rounds += 1
+        }
+    }
+}
+
+fn failure(result Result<void, String>) String {
+    match result {
+        Ok: ""
+        Err(reason): text.Copy(reason)
+    }
+}
+
+fn join(near Config, far Config) both {
+    const first = NewClient(near) else reason {
+        panic(reason)
+    }
+    const second = NewServer(far) else reason {
+        panic(reason)
+    }
+    var out = both { near = first far = second fault = "" }
+    out.settle()
+    out
+}
+
+fn say(&from Session, words String) void {
+    from.Send(octets.FromText(words)) else reason {
+        panic(reason)
+    }
+}
+
+fn heard(&from Session) String {
+    textOf(from.Input())
+}
+
+test "two sides talk" {
+    var pair = join(client("db.example"), server())
+    expect(pair.fault == "")
+    expect(pair.near.IsReady() && pair.far.IsReady())
+    expect(pair.near.Version() == "TLSv1.3")
+    expect(text.StartsWith(pair.near.Cipher(), "TLS_"))
+    expect(pair.near.PeerCertificate().Len() > 300)
+    expect(pair.far.PeerCertificate().Len() == 0)
+    say(&pair.near, "hello")
+    say(&pair.near, " there")
+    say(&pair.far, "good day")
+    pair.settle()
+    expect(heard(&pair.far) == "hello there" && heard(&pair.far) == "")
+    expect(heard(&pair.near) == "good day")
+    expect(!pair.near.IsClosed())
+    pair.far.Close()
+    pair.settle()
+    expect(pair.near.IsClosed() && pair.fault == "")
+}
+
+test "large data goes through" {
+    var pair = join(client("db.example"), server())
+    var data = octets.New()
+    while data.Len() < 3000000 {
+        data.Push(u64.From(data.Len()) * 7919 % 251)
+    }
+    pair.near.Send(data) else reason {
+        panic(reason)
+    }
+    pair.settle()
+    expect(pair.far.Input().Equal(data))
+}
+
+test "the certificate must fit" {
+    expect(join(client("a.db.example"), server()).fault == "")
+    expect(join(client("127.0.0.1"), server()).fault == "")
+    const mismatch = join(client("example.com"), server())
+    expect(mismatch.fault == "hostname mismatch")
+    expect(!mismatch.near.IsReady())
+    const address = join(client("127.0.0.2"), server())
+    expect(address.fault == "IP address mismatch")
+    var stranger = client("db.example")
+    stranger.Roots = fileOf("other.pem")
+    const unknown = join(stranger, server())
+    expect(unknown.fault == "unable to get local issuer certificate")
+    // The authorities of the system do not know the test either.
+    const usual = join(To("db.example"), server())
+    expect(usual.fault == "unable to get local issuer certificate")
+    const old = As(fileOf("old.pem"), fileOf("old.key"))
+    const late = join(client("db.example"), old)
+    expect(late.fault == "certificate has expired")
+}
+
+test "checks can be turned off" {
+    var config = To("")
+    config.IsUnchecked = true
+    const pair = join(config, server())
+    expect(pair.fault == "" && pair.near.IsReady())
+}
+
+test "a server can ask who the client is" {
+    var asks = server()
+    asks.Roots = fileOf("root.pem")
+    const nobody = join(client("db.example"), asks)
+    expect(nobody.fault != "")
+    var anna = client("db.example")
+    anna.Certificate = fileOf("client.pem")
+    anna.Key = fileOf("client.key")
+    const pair = join(anna, asks)
+    expect(pair.fault == "" && pair.far.PeerCertificate().Len() > 300)
+}
+
+test "a protocol is chosen" {
+    var near = client("db.example")
+    near.Protocols = list("h2", "http/1.1")
+    var far = server()
+    far.Protocols = list("http/1.1", "")
+    const pair = join(near, far)
+    expect(pair.near.Protocol() == "http/1.1")
+    expect(pair.far.Protocol() == "http/1.1")
+    far.Protocols = list("smtp", "")
+    expect(join(near, far).fault != "")
+    expect(join(client("db.example"), far).near.Protocol() == "")
+}
+
+test "wrong settings are refused" {
+    var none = To("")
+    expect(problem(NewClient(none)) == "the name of the server is missing")
+    var mixed = server()
+    mixed.Key = fileOf("client.key")
+    expect(problem(NewServer(mixed)) != "")
+    expect(problem(NewServer(To("db.example"))) != "")
+    none = client("db.example")
+    none.Roots = "no certificate"
+    expect(problem(NewClient(none)) != "")
+}
+
+fn problem(result Result<own Session, String>) String {
+    match result {
+        Ok(session): ""
+        Err(reason): text.Copy(reason)
+    }
+}
+
+test "damage ends the session" {
+    var pair = join(client("db.example"), server())
+    expect(failure(pair.near.Send(octets.New())) == "")
+    say(&pair.near, "hello")
+    const sent = pair.near.Output()
+    var broken = sent.Copy()
+    broken.Set(broken.Len() - 1, broken.At(broken.Len() - 1) ^ 1)
+    expect(failure(pair.far.Receive(broken)) != "")
+    expect(failure(pair.far.Receive(octets.New())) != "")
+    const early = NewClient(client("db.example")) else reason {
+        panic(reason)
+    }
+    var first = early
+    const words = octets.FromText("too early")
+    expect(failure(first.Send(words)) == "the handshake is not done yet")
+    expect(first.Output().Len() > 100)
+}
